@@ -6,7 +6,6 @@
 <title>家教工時簿</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600&family=Noto+Sans+TC:wght@400;500;700&display=swap" rel="stylesheet">
-<script src="https://accounts.google.com/gsi/client" async defer></script>
 <style>
 /* VOICE: 安靜、實用的老師手帳，每晚花十秒就能確認
    IDEA: 紙本點名簿——藍筆記時數、紅筆標出沒確認的日子
@@ -113,7 +112,7 @@ details.guide{margin-top:10px;border:1px solid var(--line);border-radius:10px;pa
 details.guide summary{cursor:pointer;font-weight:500;color:var(--blue);user-select:none}
 details.guide ol{margin:8px 0 0;padding-left:20px;color:var(--ink);line-height:1.6}
 details.guide code{background:var(--bg);padding:1px 5px;border-radius:4px;border:1px solid var(--line);font-family:monospace;font-size:12px;word-break:break-all}
-.toast{position:fixed;left:50%;bottom:90px;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:10px 16px;border-radius:10px;font-size:14px;opacity:0;transition:opacity .2s;pointer-events:none;z-index:9;white-space:nowrap}
+.toast{position:fixed;left:50%;bottom:90px;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:10px 16px;border-radius:10px;font-size:14px;opacity:0;transition:opacity .2s;pointer-events:none;z-index:9;width:max-content;max-width:calc(100vw - 32px)}
 .toast.show{opacity:1}
 @media(prefers-reduced-motion:reduce){.toast{transition:none}}
 </style>
@@ -138,38 +137,26 @@ details.guide code{background:var(--bg);padding:1px 5px;border-radius:4px;border
 {
 const TZ = "Asia/Taipei", WK = "日一二三四五六";
 const STORAGE_KEY = "tutor_timesheet_v1";
-const GDRIVE_CFG_KEY = "tutor_timesheet_gdrive_v1";
-const DRIVE_FILE_NAME = "家教工時簿_資料備份.json";
-const DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file";
+const SYNC_CFG_KEY = "tutor_timesheet_github_v1";
+const SYNC_FILE = "tutor.json";
 
 // 應用程式全域狀態
 const S = {
   schedule: [],
   scheduleDraft: null,
+  scheduleBase: null, // 開始編輯課表時的版本，用來分辨哪些是自己改的
+  gone: {},           // 已刪除的學生 id → 刪除時間
   months: {},
   drafts: {},
   start: null,
-  updatedAt: null,
   view: "today",
   day: todayKey(),
   month: todayKey().slice(0, 7),
   saving: false,
   armed: null,
-  // Google Drive 同步狀態
-  gdrive: {
-    clientId: "",
-    accessToken: null,
-    expiresAt: 0,
-    fileId: null,
-    status: "local", // local | connected | syncing | error
-    lastSync: null,
-    errorMsg: ""
-  }
+  stale: false, // 同步帶來新資料，但畫面還沒更新
+  sync: {cfg: null, status: "local", msg: ""} // status: local | wait | syncing | ok | error
 };
-
-let tokenClient = null;
-let loadedClientId = "";
-let pendingDriveAction = null;
 
 const $ = id => document.getElementById(id);
 const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -191,63 +178,81 @@ function toast(t){
   toast.t = setTimeout(() => el.classList.remove("show"), 2200);
 }
 
-/* ---------- localStorage 離線儲存與讀取 ---------- */
-function loadStore(){
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) {
-      const data = JSON.parse(raw);
-      if (data && typeof data === "object") {
-        if (Array.isArray(data.schedule)) S.schedule = data.schedule;
-        if (data.months && typeof data.months === "object") S.months = data.months;
-        if (typeof data.start === "string") S.start = data.start;
-        if (typeof data.updatedAt === "string") S.updatedAt = data.updatedAt;
+/* ---------- 資料格式與合併 ---------- */
+const isObj = v => !!v && typeof v === "object" && !Array.isArray(v);
+const validData = d => isObj(d) && Array.isArray(d.schedule) && isObj(d.months);
+const sorted = o => Object.fromEntries(Object.entries(o).sort(([a], [b]) => a < b ? -1 : 1));
+const dayAt = d => d.at || d.confirmedAt || "";
+// 一定比 prev 晚的時間，避免裝置時鐘不準時新的修改輸給舊的
+const stampAfter = (prev = "") => {
+  const now = new Date().toISOString();
+  return now > prev ? now : new Date(Date.parse(prev) + 1).toISOString();
+};
+// 兩份裡取較新的；時間相同時用內容決定，讓每台裝置結果一致
+const newer = (a, b, at) => {
+  if (!a || !b) return a || b;
+  if (at(a) !== at(b)) return at(a) > at(b) ? a : b;
+  return JSON.stringify(a) >= JSON.stringify(b) ? a : b;
+};
+
+function mergeData(...list){
+  const students = {}, gone = {}, months = {};
+  let start = null;
+  for (const d of list) {
+    if (!validData(d)) continue;
+    for (const s of d.schedule) {
+      const x = s.at ? s : {...s, at: d.updatedAt || ""}; // 舊版資料沒有逐筆時間
+      students[s.id] = newer(students[s.id], x, v => v.at);
+    }
+    for (const [id, at] of Object.entries(d.gone || {})) if (at > (gone[id] || "")) gone[id] = at;
+    for (const [ym, m] of Object.entries(d.months)) {
+      const days = months[ym] ||= {};
+      for (const [k, v] of Object.entries(m?.days || {})) {
+        if (Array.isArray(v?.entries)) days[k] = newer(days[k], v, dayAt);
       }
     }
-    const gRaw = localStorage.getItem(GDRIVE_CFG_KEY);
-    if (gRaw) {
-      const gData = JSON.parse(gRaw);
-      if (gData && typeof gData === "object") {
-        S.gdrive.clientId = gData.clientId || "";
-        S.gdrive.fileId = gData.fileId || null;
-        S.gdrive.lastSync = gData.lastSync || null;
-      }
-    }
-  } catch (e) {
-    console.error("讀取本機資料失敗:", e);
-    toast("讀取本機資料時發生錯誤");
+    if (typeof d.start === "string" && (!start || d.start < start)) start = d.start;
   }
-}
-
-function saveGdriveConfig(){
-  try {
-    localStorage.setItem(GDRIVE_CFG_KEY, JSON.stringify({
-      clientId: S.gdrive.clientId,
-      fileId: S.gdrive.fileId,
-      lastSync: S.gdrive.lastSync
-    }));
-  } catch (e) {
-    console.error("儲存 Google Drive 設定失敗:", e);
+  for (const id in gone) {
+    if (!students[id]) continue;
+    if (gone[id] >= students[id].at) delete students[id];
+    else delete gone[id];
   }
-}
-
-function getPayload(){
   return {
-    version: 1,
-    schedule: S.schedule,
-    months: S.months,
-    start: S.start,
-    updatedAt: S.updatedAt || new Date().toISOString()
+    version: 2,
+    schedule: Object.values(students).sort((a, b) => a.id < b.id ? -1 : 1),
+    gone: sorted(gone),
+    months: sorted(Object.fromEntries(Object.entries(months).map(([ym, days]) => [ym, {days: sorted(days)}]))),
+    start
   };
 }
 
-function persistStore(syncToCloud = true){
-  S.updatedAt = new Date().toISOString();
+/* ---------- 本機儲存 ---------- */
+function readKey(k){
+  try { return JSON.parse(localStorage.getItem(k)); } catch (_) { return null; }
+}
+const getPayload = () => mergeData({schedule: S.schedule, gone: S.gone, months: S.months, start: S.start});
+
+function useData(d){
+  S.schedule = d.schedule;
+  S.gone = d.gone;
+  S.months = d.months;
+  S.start = d.start;
+}
+
+function loadStore(){
+  useData(mergeData(readKey(STORAGE_KEY)));
+  const c = readKey(SYNC_CFG_KEY);
+  if (c?.repo && c?.token) S.sync = {cfg: c, status: "wait", msg: ""};
+}
+
+function persistStore(){
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(getPayload()));
-    if (syncToCloud && S.gdrive.accessToken && Date.now() < S.gdrive.expiresAt) {
-      pushToDrive(true);
-    }
+    // 先併入已存的資料，避免同時開兩個分頁時互相蓋掉
+    const d = mergeData(readKey(STORAGE_KEY), getPayload());
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(d));
+    useData(d);
+    queueSync();
     return true;
   } catch (e) {
     console.error("儲存至 localStorage 失敗:", e);
@@ -256,273 +261,195 @@ function persistStore(syncToCloud = true){
   }
 }
 
-/* ---------- Google Drive REST API v3 & GIS 授權 ---------- */
-function ensureTokenClient(){
-  const cid = S.gdrive.clientId.trim();
-  if (!cid) {
-    toast("請先輸入 Google OAuth Client ID");
-    return false;
-  }
-  if (!window.google?.accounts?.oauth2) {
-    toast("Google 登入元件尚未載入完成，請稍候再試");
-    return false;
-  }
-  if (!tokenClient || loadedClientId !== cid) {
-    tokenClient = google.accounts.oauth2.initTokenClient({
-      client_id: cid,
-      scope: DRIVE_SCOPE,
-      callback: async (resp) => {
-        if (resp.error) {
-          S.gdrive.status = "error";
-          S.gdrive.errorMsg = "授權取消或失敗 (" + resp.error + ")";
-          toast("Google 授權失敗");
-          render();
-          return;
-        }
-        S.gdrive.accessToken = resp.access_token;
-        S.gdrive.expiresAt = Date.now() + ((+resp.expires_in || 3500) - 60) * 1000;
-        S.gdrive.status = "connected";
-        S.gdrive.errorMsg = "";
-        render();
+// 併入其他裝置或分頁的資料
+function absorb(d){
+  const before = JSON.stringify(getPayload());
+  const merged = mergeData(readKey(STORAGE_KEY), getPayload(), d);
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
+  useData(merged);
+  if (JSON.stringify(merged) !== before) S.stale = true;
+}
 
-        const action = pendingDriveAction;
-        pendingDriveAction = null;
-        if (action === "pull") {
-          await pullFromDrive(false);
-        } else if (action === "push") {
-          await pushToDrive(false);
-        } else {
-          await initialSyncWithDrive();
-        }
-      }
-    });
-    loadedClientId = cid;
+// 還原備份：備份裡有的以備份為準，備份裡沒有的保留
+function restoreBackup(parsed){
+  const b = {schedule: Array.isArray(parsed.schedule) ? parsed.schedule : [], months: isObj(parsed.months) ? parsed.months : {}, start: parsed.start};
+  const cur = getPayload(), old = Object.fromEntries(cur.schedule.map(s => [s.id, s.at]));
+  const schedule = b.schedule.map(s => ({...s, at: stampAfter([old[s.id] || "", cur.gone[s.id] || ""].sort()[1])}));
+  const months = {};
+  for (const [ym, m] of Object.entries(b.months)) {
+    months[ym] = {days: {}};
+    for (const [k, v] of Object.entries(m?.days || {})) {
+      months[ym].days[k] = {...v, at: stampAfter(dayAt(cur.months[ym]?.days[k] || {}))};
+    }
   }
+  const prev = {schedule: S.schedule, gone: S.gone, months: S.months, start: S.start};
+  useData(mergeData(cur, {...b, schedule, months}));
+  if (!persistStore()) { useData(prev); return false; }
+  S.scheduleDraft = null;
+  S.drafts = {};
   return true;
 }
 
-function requestDriveAuth(action = "init", promptMode = ""){
-  if (!ensureTokenClient()) return;
-  pendingDriveAction = action;
-  tokenClient.requestAccessToken({prompt: promptMode});
+/* ---------- GitHub 同步（私人 repo 裡的 tutor.json） ---------- */
+class SyncError extends Error {}
+
+const b64enc = s => {
+  const b = new TextEncoder().encode(s);
+  let o = "";
+  for (let i = 0; i < b.length; i += 8192) o += String.fromCharCode(...b.subarray(i, i + 8192));
+  return btoa(o);
+};
+const b64dec = s => new TextDecoder().decode(Uint8Array.from(atob(s.replace(/\s/g, "")), c => c.charCodeAt(0)));
+
+async function gh(cfg, path, opt = {}){
+  let r;
+  try {
+    r = await fetch("https://api.github.com/repos/" + cfg.repo.split("/").map(encodeURIComponent).join("/") + path, {
+      ...opt, cache: "no-store",
+      headers: {Authorization: `Bearer ${cfg.token}`, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+    });
+  } catch (_) { throw new SyncError("目前離線，資料先存在這台裝置，連上網路後會自動同步"); }
+  if (r.status === 401) throw new SyncError("Token 無效或已過期，請中斷連線後重新連接");
+  if (r.status === 429 || (r.status === 403 && r.headers.get("x-ratelimit-remaining") === "0")) throw new SyncError("GitHub 暫時限制連線次數，請稍後再試");
+  if (r.status >= 500) throw new SyncError("GitHub 暫時沒有回應，稍後會再試");
+  return r;
 }
 
-async function driveFetch(url, options = {}){
-  if (!S.gdrive.accessToken || Date.now() >= S.gdrive.expiresAt) {
-    S.gdrive.accessToken = null;
-    S.gdrive.status = "error";
-    S.gdrive.errorMsg = "登入憑證已過期，請重新點擊「連線 Google 雲端」";
-    render();
-    throw new Error("TOKEN_EXPIRED");
-  }
-  const headers = new Headers(options.headers || {});
-  headers.set("Authorization", "Bearer " + S.gdrive.accessToken);
-  const res = await fetch(url, {...options, headers});
-  if (res.status === 401) {
-    S.gdrive.accessToken = null;
-    S.gdrive.status = "error";
-    S.gdrive.errorMsg = "憑證已失效，請重新連線 Google 雲端";
-    render();
-    throw new Error("UNAUTHORIZED");
-  }
-  return res;
+async function checkRepo(cfg){
+  const r = await gh(cfg, "");
+  if (!r.ok) throw new SyncError("找不到這個 repo，或 Token 沒有勾選它");
+  if (!(await r.json()).private) throw new SyncError("這個 repo 是公開的，任何人都看得到你的收入。請改用私人（Private）repo");
 }
 
-async function findDriveFile(){
-  if (S.gdrive.fileId) {
-    const check = await driveFetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(S.gdrive.fileId)}?fields=id,name,trashed`);
-    if (check.ok) {
-      const meta = await check.json();
-      if (!meta.trashed) return meta.id;
+async function pullRemote(cfg){
+  const r = await gh(cfg, "/contents/" + SYNC_FILE);
+  if (r.status === 404) { await checkRepo(cfg); return {data: null, text: ""}; }
+  if (!r.ok) throw new SyncError(`讀取失敗（${r.status}），請確認 Token 的 Contents 權限`);
+  let j = await r.json();
+  const sha = j.sha;
+  if (j.encoding !== "base64") { // 超過 1MB 時內容要另外拿
+    const b = await gh(cfg, "/git/blobs/" + sha);
+    if (!b.ok) throw new SyncError(`讀取失敗（${b.status}）`);
+    j = await b.json();
+  }
+  const text = b64dec(j.content);
+  let data;
+  try { data = JSON.parse(text); } catch (_) { /* 下面統一處理 */ }
+  if (!validData(data)) throw new SyncError(`雲端的 ${SYNC_FILE} 格式損壞，已停止同步以免蓋掉它。可從該 repo 的 commit 紀錄還原`);
+  return {data, sha, text};
+}
+
+async function syncOnce(cfg){
+  for (let i = 0; i < 5; i++) {
+    const remote = await pullRemote(cfg);
+    if (S.sync.cfg !== cfg) return; // 途中已中斷連線
+    if (remote.data) absorb(remote.data);
+    const d = getPayload(), text = JSON.stringify(d);
+    if (text === remote.text || (!remote.sha && !d.schedule.length && !Object.keys(d.months).length)) return;
+    const r = await gh(cfg, "/contents/" + SYNC_FILE, {
+      method: "PUT", body: JSON.stringify({message: "Update tutor timesheet", content: b64enc(text), sha: remote.sha})
+    });
+    if (r.ok) {
+      if (JSON.stringify(getPayload()) === text) return;
+      continue; // 上傳途中又有修改
     }
-    S.gdrive.fileId = null;
+    if (r.status === 409 || r.status === 422) { // 另一台裝置剛好先寫入：重讀、合併、再試
+      await new Promise(ok => setTimeout(ok, 300 * (i + 1)));
+      continue;
+    }
+    throw new SyncError("無法寫入，Token 的 Contents 權限要設成 Read and write");
   }
-  const q = encodeURIComponent(`name='${DRIVE_FILE_NAME}' and trashed=false`);
-  const res = await driveFetch(`https://www.googleapis.com/drive/v3/files?q=${q}&spaces=drive&fields=files(id,name,modifiedTime)&orderBy=modifiedTime desc`);
-  if (!res.ok) throw new Error("搜尋雲端檔案失敗 (" + res.status + ")");
-  const data = await res.json();
-  if (data.files && data.files.length > 0) {
-    S.gdrive.fileId = data.files[0].id;
-    saveGdriveConfig();
-    return S.gdrive.fileId;
+  throw new SyncError("同時有其他裝置在寫入，稍後會再試");
+}
+
+let syncTimer, syncRunning = false, syncAgain = false;
+function setSync(status, msg){
+  S.sync.status = status;
+  S.sync.msg = msg;
+  showSync();
+}
+function showSync(){
+  const {status, msg} = S.sync, badge = $("syncBadge"), detail = $("syncDetail");
+  badge.className = "sync-pill" + (status === "error" ? " err" : status === "ok" ? " ok" : "");
+  badge.textContent = {local: "本機模式", wait: "等待同步", syncing: "同步中…", ok: "已同步", error: "同步失敗"}[status];
+  if (detail) {
+    detail.className = "status " + (status === "error" ? "todo" : "ok");
+    detail.textContent = msg || badge.textContent;
   }
+}
+function queueSync(){
+  if (!S.sync.cfg) return;
+  setSync("wait", "等待同步…");
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(syncNow, 1200);
+}
+async function syncNow(){
+  const cfg = S.sync.cfg;
+  if (!cfg) return;
+  if (syncRunning) { syncAgain = true; return; }
+  syncRunning = true;
+  clearTimeout(syncTimer);
+  setSync("syncing", "同步中…");
+  try {
+    await syncOnce(cfg);
+    if (S.sync.cfg === cfg) setSync("ok", "已同步 " + new Date().toLocaleTimeString("zh-TW", {timeZone: TZ, hour: "2-digit", minute: "2-digit", hour12: false}));
+  } catch (e) {
+    if (!(e instanceof SyncError)) console.error("同步失敗:", e);
+    if (S.sync.cfg === cfg) setSync("error", e instanceof SyncError ? e.message : "同步時發生未預期的錯誤");
+  }
+  syncRunning = false;
+  refreshIfIdle();
+  if (syncAgain) { syncAgain = false; syncNow(); }
+}
+
+// 正在輸入時不重畫，避免打到一半的字消失；下次同步或操作時會更新
+function refreshIfIdle(){
+  if (!S.stale) return;
+  const typing = $("app").contains(document.activeElement) && document.activeElement.matches("input,select");
+  const pending = ["addVal", "addName", "ghRepo", "ghToken", "ghCode"].some(id => $(id)?.value);
+  if (!typing && !pending) render();
+}
+
+async function connectSync(repo, token){
+  repo = String(repo || "").trim().replace(/^https:\/\/github\.com\//, "").replace(/(\.git)?\/?$/, "");
+  token = String(token || "").trim();
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !/^[\w-]+$/.test(token)) return toast("請填「帳號/repo 名稱」和 Token");
+  const cfg = {repo, token};
+  toast("連接中…");
+  try {
+    await checkRepo(cfg);
+    localStorage.setItem(SYNC_CFG_KEY, JSON.stringify(cfg));
+  } catch (e) {
+    return toast(e instanceof SyncError ? e.message : "連接失敗，請再試一次");
+  }
+  S.sync = {cfg, status: "wait", msg: ""};
+  render();
+  await syncNow();
+  toast(S.sync.status === "error" ? S.sync.msg : "已連接並同步");
+}
+
+// 設定碼：這個網站和健身紀錄是 base64 的 {repo, token}，飲食紀錄多了 diet: 開頭和 owner
+function connectByCode(code){
+  let c;
+  try { c = JSON.parse(atob(code.trim().replace(/^diet:/, ""))); } catch (_) { /* 下面處理 */ }
+  if (!c?.repo || !c?.token) return toast("設定碼不完整，請重新複製");
+  connectSync(c.owner ? `${c.owner}/${c.repo}` : c.repo, c.token);
+}
+
+// 同網域的另外兩個網站若已連線，可以直接沿用
+function siblingConn(){
+  const w = readKey("workout-log.cfg"), d = readKey("conn");
+  if (w?.repo && w?.token) return {name: "健身紀錄", repo: w.repo, token: w.token};
+  if (d?.owner && d?.repo && d?.token) return {name: "飲食紀錄", repo: `${d.owner}/${d.repo}`, token: d.token};
   return null;
 }
 
-async function readDriveFileContent(fileId){
-  const res = await driveFetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`);
-  if (!res.ok) throw new Error("讀取雲端檔案內容失敗 (" + res.status + ")");
-  return await res.json();
-}
-
-async function writeDriveFileContent(fileId, payloadObj){
-  const metadata = {
-    name: DRIVE_FILE_NAME,
-    mimeType: "application/json"
-  };
-  const boundary = "-------tutor_timesheet_boundary_" + Date.now();
-  const body = [
-    `--${boundary}`,
-    "Content-Type: application/json; charset=UTF-8",
-    "",
-    JSON.stringify(metadata),
-    `--${boundary}`,
-    "Content-Type: application/json; charset=UTF-8",
-    "",
-    JSON.stringify(payloadObj, null, 2),
-    `--${boundary}--`
-  ].join("\r\n");
-
-  const url = fileId
-    ? `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(fileId)}?uploadType=multipart&fields=id,modifiedTime`
-    : `https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,modifiedTime`;
-
-  const res = await driveFetch(url, {
-    method: fileId ? "PATCH" : "POST",
-    headers: {"Content-Type": `multipart/related; boundary=${boundary}`},
-    body
-  });
-  if (!res.ok) throw new Error("上傳至 Google Drive 失敗 (" + res.status + ")");
-  const result = await res.json();
-  S.gdrive.fileId = result.id;
-  S.gdrive.lastSync = new Date().toLocaleString("zh-TW", {timeZone: TZ, month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit"});
-  saveGdriveConfig();
-  return result;
-}
-
-async function initialSyncWithDrive(){
-  S.gdrive.status = "syncing";
-  S.gdrive.errorMsg = "";
+function disconnectSync(){
+  if (!confirm("要中斷連線嗎？紀錄會留在這台裝置，但不再同步。")) return;
+  localStorage.removeItem(SYNC_CFG_KEY);
+  clearTimeout(syncTimer);
+  S.sync = {cfg: null, status: "local", msg: ""};
   render();
-  try {
-    const fileId = await findDriveFile();
-    if (!fileId) {
-      await writeDriveFileContent(null, getPayload());
-      S.gdrive.status = "connected";
-      toast("已在 Google 雲端建立「" + DRIVE_FILE_NAME + "」");
-      render();
-      return;
-    }
-    const cloud = await readDriveFileContent(fileId);
-    const hasLocalData = S.schedule.length > 0 || Object.keys(S.months).length > 0;
-    const hasCloudData = cloud && (Array.isArray(cloud.schedule) && cloud.schedule.length > 0 || (cloud.months && Object.keys(cloud.months).length > 0));
-
-    if (!hasLocalData && hasCloudData) {
-      applyImportedData(cloud);
-      S.gdrive.lastSync = new Date().toLocaleString("zh-TW", {timeZone: TZ, month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit"});
-      saveGdriveConfig();
-      S.gdrive.status = "connected";
-      toast("已從 Google 雲端載入紀錄");
-      render();
-    } else if (hasLocalData && !hasCloudData) {
-      await writeDriveFileContent(fileId, getPayload());
-      S.gdrive.status = "connected";
-      toast("已將本機紀錄同步至 Google 雲端");
-      render();
-    } else if (hasLocalData && hasCloudData) {
-      const cloudTime = cloud.updatedAt ? Date.parse(cloud.updatedAt) : 0;
-      const localTime = S.updatedAt ? Date.parse(S.updatedAt) : 0;
-      if (cloudTime > localTime) {
-        applyImportedData(cloud);
-        toast("已從 Google 雲端同步較新的紀錄");
-      } else {
-        await writeDriveFileContent(fileId, getPayload());
-        toast("已將本機最新紀錄上傳至 Google 雲端");
-      }
-      S.gdrive.lastSync = new Date().toLocaleString("zh-TW", {timeZone: TZ, month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit"});
-      saveGdriveConfig();
-      S.gdrive.status = "connected";
-      render();
-    } else {
-      S.gdrive.lastSync = new Date().toLocaleString("zh-TW", {timeZone: TZ, month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit"});
-      saveGdriveConfig();
-      S.gdrive.status = "connected";
-      toast("已連線 Google 雲端硬碟");
-      render();
-    }
-  } catch (e) {
-    console.error("Google Drive 初始同步失敗:", e);
-    S.gdrive.status = "error";
-    S.gdrive.errorMsg = e.message || "同步失敗";
-    toast("雲端同步失敗：" + S.gdrive.errorMsg);
-    render();
-  }
-}
-
-async function pushToDrive(silent = false){
-  if (!S.gdrive.accessToken || Date.now() >= S.gdrive.expiresAt) {
-    if (!silent) requestDriveAuth("push");
-    return;
-  }
-  S.gdrive.status = "syncing";
-  if (!silent) render();
-  try {
-    const fileId = await findDriveFile();
-    await writeDriveFileContent(fileId, getPayload());
-    S.gdrive.status = "connected";
-    S.gdrive.errorMsg = "";
-    if (!silent) toast("已上傳至 Google 雲端硬碟");
-  } catch (e) {
-    console.error("上傳雲端失敗:", e);
-    S.gdrive.status = "error";
-    S.gdrive.errorMsg = e.message || "上傳失敗";
-    if (!silent) toast("上傳雲端失敗");
-  }
-  render();
-}
-
-async function pullFromDrive(silent = false){
-  if (!S.gdrive.accessToken || Date.now() >= S.gdrive.expiresAt) {
-    if (!silent) requestDriveAuth("pull");
-    return;
-  }
-  S.gdrive.status = "syncing";
-  if (!silent) render();
-  try {
-    const fileId = await findDriveFile();
-    if (!fileId) {
-      S.gdrive.status = "connected";
-      if (!silent) toast("雲端尚未建立備份檔，將先上傳目前資料");
-      await pushToDrive(silent);
-      return;
-    }
-    const cloud = await readDriveFileContent(fileId);
-    applyImportedData(cloud);
-    S.gdrive.lastSync = new Date().toLocaleString("zh-TW", {timeZone: TZ, month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit"});
-    saveGdriveConfig();
-    S.gdrive.status = "connected";
-    S.gdrive.errorMsg = "";
-    if (!silent) toast("已從 Google 雲端載入並覆蓋本機資料");
-  } catch (e) {
-    console.error("從雲端載入失敗:", e);
-    S.gdrive.status = "error";
-    S.gdrive.errorMsg = e.message || "載入失敗";
-    if (!silent) toast("從雲端載入失敗");
-  }
-  render();
-}
-
-function disconnectDrive(){
-  if (S.gdrive.accessToken && window.google?.accounts?.oauth2) {
-    try { google.accounts.oauth2.revoke(S.gdrive.accessToken); } catch (_) {}
-  }
-  S.gdrive.accessToken = null;
-  S.gdrive.expiresAt = 0;
-  S.gdrive.status = "local";
-  S.gdrive.errorMsg = "";
-  toast("已中斷 Google 雲端連線（切換回本機模式）");
-  render();
-}
-
-function applyImportedData(parsed){
-  if (!parsed || typeof parsed !== "object") throw new Error("格式不符");
-  S.schedule = Array.isArray(parsed.schedule) ? parsed.schedule : [];
-  S.months = parsed.months && typeof parsed.months === "object" ? parsed.months : {};
-  S.start = typeof parsed.start === "string" ? parsed.start : null;
-  S.updatedAt = typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date().toISOString();
-  S.scheduleDraft = null;
-  S.drafts = {};
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(getPayload()));
 }
 
 /* ---------- 計費核心邏輯 ---------- */
@@ -577,7 +504,7 @@ function confirmDay(k){
   doc.days = doc.days || {};
   doc.days[k] = {
     entries: d.entries.filter(e => !e.off && e.amount > 0),
-    confirmedAt: new Date().toISOString()
+    confirmedAt: stampAfter(dayAt(doc.days[k] || {}))
   };
 
   S.saving = true;
@@ -597,6 +524,8 @@ function confirmDay(k){
 }
 
 function saveSchedule(){
+  const base = Object.fromEntries((S.scheduleBase || []).map(s => [s.id, s]));
+  const current = Object.fromEntries(S.schedule.map(s => [s.id, s]));
   const list = S.scheduleDraft.map(s => ({
     ...s,
     name: (s.name || "").trim() || "未命名",
@@ -604,8 +533,20 @@ function saveSchedule(){
     rate: +s.rate || 0,
     table: (s.table || []).map(r => [+r[0], +r[1]]).filter(r => r[0] > 0)
   }));
-  const prevSchedule = S.schedule;
-  S.schedule = list;
+  const prevSchedule = S.schedule, prevGone = S.gone;
+  // 只套用自己改過的部分，編輯期間從其他裝置同步來的學生不受影響
+  const gone = {...S.gone};
+  for (const s of list) {
+    if (base[s.id] && JSON.stringify(base[s.id]) === JSON.stringify(s)) continue;
+    current[s.id] = {...s, at: stampAfter([current[s.id]?.at || "", gone[s.id] || ""].sort()[1])};
+  }
+  for (const id in base) {
+    if (list.some(s => s.id === id)) continue;
+    gone[id] = stampAfter(current[id]?.at);
+    delete current[id];
+  }
+  S.schedule = Object.values(current);
+  S.gone = gone;
 
   if (persistStore()) {
     S.scheduleDraft = null;
@@ -615,6 +556,7 @@ function saveSchedule(){
     toast("課表已儲存");
   } else {
     S.schedule = prevSchedule;
+    S.gone = prevGone;
   }
   render();
 }
@@ -782,7 +724,11 @@ function downloadBlob(filename, content, mimeType){
 
 /* ---------- 分頁三：課表設定 ---------- */
 function viewSchedule(){
-  const list = S.scheduleDraft ||= structuredClone(sched());
+  if (!S.scheduleDraft) {
+    S.scheduleBase = structuredClone(sched());
+    S.scheduleDraft = structuredClone(sched());
+  }
+  const list = S.scheduleDraft;
   const cards = list.map((s, i) => `
   <div class="card">
     <label class="f">學生<input data-a="sname" data-i="${i}" value="${esc(s.name)}" placeholder="例如 王小明"></label>
@@ -803,8 +749,7 @@ function viewSchedule(){
   </div>`).join("");
 
   const week = list.reduce((a, s) => a + (s.days || []).length * pay(s, +s.hours || 0), 0);
-  const isConnected = !!S.gdrive.accessToken && Date.now() < S.gdrive.expiresAt;
-  const originUrl = location.origin && location.origin !== "null" ? location.origin : "（請先透過網址開啟或部署至 GitHub Pages / Vercel）";
+  const sib = S.sync.cfg ? null : siblingConn();
 
   return `
     <p class="note" style="margin-top:0">照這份課表，一週約 <b class="num" id="week">${money(week)}</b>。改課表不會動到已確認的紀錄。</p>
@@ -812,38 +757,39 @@ function viewSchedule(){
     <button data-a="sadd" style="width:100%">＋ 新增學生</button>
 
     <div class="sec">
-      <h3>Google 雲端硬碟同步</h3>
+      <h3>跨裝置同步</h3>
       <div class="card" style="margin-bottom:0">
-        ${isConnected
-          ? `<p class="status ok" style="margin-bottom:10px">已連線 Google 雲端（檔案：${esc(DRIVE_FILE_NAME)}）${S.gdrive.lastSync ? `<br><small>上次同步：${esc(S.gdrive.lastSync)}</small>` : ""}</p>`
-          : (S.gdrive.status === "error"
-            ? `<p class="status todo" style="margin-bottom:10px">${esc(S.gdrive.errorMsg || "尚未連線")}</p>`
-            : `<p class="note" style="margin:0 0 10px">登入後，每次「確認工時」或「儲存課表」都會自動備份至您的 Google 雲端硬碟（僅存取本程式建立的單一檔案，不會讀取其他雲端資料）。</p>`)}
-        <label class="f">Google OAuth 2.0 用戶端 ID (Client ID)
-          <input data-a="gclientid" value="${esc(S.gdrive.clientId)}" placeholder="例如 123456789-xxxx.apps.googleusercontent.com">
-        </label>
-        <div class="grid2" style="margin-top:10px">
-          ${isConnected
-            ? `<button data-a="gdrivePush">立即上傳至雲端</button>
-               <button data-a="gdrivePull">從雲端載入覆蓋</button>`
-            : `<button class="primary" data-a="gdriveConnect" style="grid-column:1/-1">登入 Google 並啟用雲端同步</button>`}
+        ${S.sync.cfg ? `
+        <p class="status ok" id="syncDetail" style="margin-bottom:10px"></p>
+        <p class="note" style="margin:0 0 10px">資料存在私人 repo <b>${esc(S.sync.cfg.repo)}</b> 的 ${SYNC_FILE}，確認工時或儲存課表後會自動同步。</p>
+        <div class="grid2">
+          <button data-a="syncNow">立即同步</button>
+          <button data-a="syncCode">複製設定碼</button>
         </div>
-        ${isConnected ? `<button class="ghost danger" data-a="gdriveDisconnect" style="width:100%;margin-top:8px">登出雲端</button>` : ""}
+        <p class="note" style="margin:10px 0 0">到另一台裝置打開這個網站，在這裡貼上設定碼就能連接。設定碼裡有你的 Token，等同密碼，只傳給自己。</p>
+        <button class="ghost danger" data-a="syncOff" style="width:100%;margin-top:8px">中斷連線</button>`
+        : `
+        <p class="note" style="margin:0 0 10px">現在資料只存在這台裝置。連接 GitHub 私人 repo 後，手機和電腦會自動同步。</p>
+        ${sib ? `<button class="primary" data-a="syncSib" style="width:100%">沿用「${sib.name}」的連線</button>
+        <p class="note" style="margin:6px 0 14px">會存到 ${esc(sib.repo)} 的 ${SYNC_FILE}，不影響${sib.name}的資料。</p>` : ""}
+        <label class="f">設定碼（從另一台裝置複製，健身或飲食紀錄的也可以）<input id="ghCode" type="password" autocomplete="off"></label>
+        <button data-a="syncByCode" style="width:100%;margin-top:8px">用設定碼連接</button>
         <details class="guide">
-          <summary>如何免費取得 Google Client ID？（約 2 分鐘設定）</summary>
+          <summary>沒有設定碼？手動連接</summary>
           <ol>
-            <li>前往 <a href="https://console.cloud.google.com/" target="_blank" rel="noopener">Google Cloud Console</a> 建立新專案，並在「API 和服務 → 程式庫」啟用 <b>Google Drive API</b>。</li>
-            <li>在「OAuth 同意畫面」選擇 <b>外部 (External)</b>，填寫應用程式名稱後，於「測試使用者」加入您自己的 Gmail。</li>
-            <li>在「憑證 → 建立憑證 → OAuth 用戶端 ID」選擇 <b>網頁應用程式</b>。</li>
-            <li>在「已授權的 JavaScript 來源」新增目前網址：<code>${esc(originUrl)}</code>，建立後複製 <b>用戶端 ID</b> 貼到上方即可。</li>
+            <li><a href="https://github.com/new?name=tutor-data&visibility=private" target="_blank" rel="noopener">建立私人 repo</a>，選 Private。</li>
+            <li><a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">建立 Fine-grained token</a>：Repository access 選 Only select repositories 並勾選該 repo，Permissions 的 Contents 設為 Read and write。</li>
           </ol>
-        </details>
+          <label class="f" style="margin-top:10px">資料 repo（帳號/名稱）<input id="ghRepo" placeholder="你的帳號/tutor-data" autocapitalize="none" autocorrect="off" spellcheck="false" autocomplete="off"></label>
+          <label class="f" style="margin-top:8px">Token<input id="ghToken" type="password" autocomplete="off"></label>
+          <button data-a="syncManual" style="width:100%;margin-top:8px">連接</button>
+        </details>`}
       </div>
     </div>
 
     <div class="sec">
       <h3>本機檔案備份與還原</h3>
-      <p class="note" style="margin:0 0 10px">所有紀錄皆同時快取於目前瀏覽器，離線也能正常使用。</p>
+      <p class="note" style="margin:0 0 10px">離線也能正常使用。匯入時，備份裡有的日子和學生以備份為準，其餘保留。</p>
       <div class="grid2">
         <button data-a="exportJson">匯出 JSON 備份</button>
         <button data-a="importJson">匯入 JSON 還原</button>
@@ -853,6 +799,11 @@ function viewSchedule(){
 
 /* ---------- 畫面渲染與路由 ---------- */
 function render(){
+  if (S.stale) { // 沒改過的草稿改用同步後的資料
+    S.stale = false;
+    for (const k in S.drafts) if (!S.drafts[k].dirty) delete S.drafts[k];
+    if (!scheduleDirty()) S.scheduleDraft = null;
+  }
   for (const v of ["today", "overview", "schedule"]) {
     const n = $("n-" + v);
     if (S.view === v) n.setAttribute("aria-current", "page");
@@ -861,22 +812,13 @@ function render(){
   const ym = todayKey().slice(0, 7);
   $("mtd").textContent = `${+ym.slice(5)} 月累計 ${money(monthStats(ym).total)}`;
 
-  // 更新頂部雲端同步狀態膠囊
-  const badge = $("syncBadge");
-  if (badge) {
-    const isConnected = !!S.gdrive.accessToken && Date.now() < S.gdrive.expiresAt;
-    badge.className = "sync-pill" + (S.gdrive.status === "error" ? " err" : (isConnected ? " ok" : ""));
-    badge.textContent = S.gdrive.status === "syncing"
-      ? "同步中…"
-      : (isConnected ? "雲端已連線" : (S.gdrive.status === "error" ? "雲端需重連" : "本機模式"));
-  }
-
   const keep = document.activeElement?.dataset?.a
     ? [document.activeElement.dataset.a, document.activeElement.dataset.i, document.activeElement.dataset.j, document.activeElement.selectionStart]
     : null;
 
   const html = S.view === "overview" ? viewOverview() : S.view === "schedule" ? viewSchedule() : viewToday();
   $("app").innerHTML = html;
+  showSync();
   updateDock();
 
   if (keep) {
@@ -899,10 +841,12 @@ function render(){
   }
 }
 
+const scheduleDirty = () => !!S.scheduleDraft && JSON.stringify(S.scheduleDraft) !== JSON.stringify(S.scheduleBase);
+
 function updateDock(){
   const dock = S.view === "today"
     ? dockToday()
-    : (S.view === "schedule" && S.scheduleDraft && JSON.stringify(S.scheduleDraft) !== JSON.stringify(sched())
+    : (S.view === "schedule" && scheduleDirty()
       ? `<button data-a="sreset">取消</button><button class="primary" data-a="ssave">儲存課表</button>`
       : "");
   $("dock").hidden = !dock;
@@ -991,13 +935,7 @@ document.addEventListener("click", ev => {
       return;
     }
     case "exportJson": {
-      const payload = JSON.stringify({
-        version: 1,
-        exportedAt: new Date().toISOString(),
-        schedule: S.schedule,
-        months: S.months,
-        start: S.start
-      }, null, 2);
+      const payload = JSON.stringify({...getPayload(), exportedAt: new Date().toISOString()}, null, 2);
       if (downloadBlob(`家教工時簿備份-${todayKey()}.json`, payload, "application/json;charset=utf-8")) {
         toast("已匯出 JSON 備份檔案");
       } else {
@@ -1011,17 +949,26 @@ document.addEventListener("click", ev => {
       fileInput.click();
       return;
     }
-    case "gdriveConnect":
-      requestDriveAuth("init", "");
+    case "syncNow":
+      syncNow();
       return;
-    case "gdrivePush":
-      pushToDrive(false);
+    case "syncSib": {
+      const c = siblingConn();
+      if (c) connectSync(c.repo, c.token);
       return;
-    case "gdrivePull":
-      pullFromDrive(false);
+    }
+    case "syncByCode":
+      connectByCode($("ghCode").value);
       return;
-    case "gdriveDisconnect":
-      disconnectDrive();
+    case "syncManual":
+      connectSync($("ghRepo").value, $("ghToken").value);
+      return;
+    case "syncCode":
+      navigator.clipboard.writeText(btoa(JSON.stringify(S.sync.cfg)))
+        .then(() => toast("已複製設定碼"), () => toast("瀏覽器不允許複製，請在另一台手動連接"));
+      return;
+    case "syncOff":
+      disconnectSync();
       return;
     case "sday": {
       const s = S.scheduleDraft[i], w = +b.dataset.w;
@@ -1076,11 +1023,6 @@ document.addEventListener("input", ev => {
     const dt = $("dayTotal");
     if (dt) dt.textContent = money(d.entries.filter(x => !x.off).reduce((x, y) => x + y.amount, 0));
   } else if (S.view === "schedule") {
-    if (a === "gclientid") {
-      S.gdrive.clientId = el.value.trim();
-      saveGdriveConfig();
-      return;
-    }
     const s = S.scheduleDraft[i];
     if (a === "sname") s.name = el.value;
     if (a === "shours") s.hours = parseFloat(el.value) || 0;
@@ -1115,11 +1057,7 @@ $("importFile").addEventListener("change", ev => {
       if (!parsed || typeof parsed !== "object" || (!Array.isArray(parsed.schedule) && typeof parsed.months !== "object")) {
         throw new Error("格式不符");
       }
-      applyImportedData(parsed);
-      if (S.gdrive.accessToken && Date.now() < S.gdrive.expiresAt) {
-        pushToDrive(true);
-      }
-      toast("備份資料已成功還原");
+      if (restoreBackup(parsed)) toast("備份資料已成功還原");
       render();
     } catch (err) {
       console.error("匯入 JSON 失敗:", err);
@@ -1135,6 +1073,15 @@ window.addEventListener("hashchange", route);
 // 啟動應用程式：讀取 localStorage 並渲染初始畫面
 loadStore();
 route();
+syncNow();
+window.addEventListener("online", syncNow);
+document.addEventListener("visibilitychange", syncNow);
+setInterval(() => { if (!document.hidden) syncNow(); }, 120000);
+window.addEventListener("storage", ev => { // 另一個分頁改了資料
+  if (ev.key !== STORAGE_KEY || !ev.newValue) return;
+  absorb(null);
+  refreshIfIdle();
+});
 }
 </script>
 </body>
