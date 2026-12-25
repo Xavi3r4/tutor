@@ -4,6 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>家教工時簿</title>
+<link rel="icon" href="icons/icon-192.png" type="image/png" sizes="192x192">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600&family=Noto+Sans+TC:wght@400;500;700&display=swap" rel="stylesheet">
 <style>
@@ -120,13 +122,13 @@ details.guide code{background:var(--bg);padding:1px 5px;border-radius:4px;border
 <body>
 <header>
   <div class="bar">
-    <h1>家教工時簿<a href="#schedule" class="sync-pill" id="syncBadge">本機模式</a></h1>
+    <h1>📚 家教工時簿<a href="#schedule" class="sync-pill" id="syncBadge">本機模式</a></h1>
     <span class="mt" id="mtd"></span>
   </div>
   <nav>
-    <a href="#today" id="n-today">今日確認</a>
-    <a href="#overview" id="n-overview">月總覽</a>
-    <a href="#schedule" id="n-schedule">課表設定</a>
+    <a href="#today" id="n-today">📝 今日確認</a>
+    <a href="#overview" id="n-overview">📊 月總覽</a>
+    <a href="#schedule" id="n-schedule">📅 課表設定</a>
   </nav>
 </header>
 <main id="app"><p class="note">載入中…</p></main>
@@ -566,8 +568,8 @@ function viewToday(){
   const k = S.day;
   const d = draftFor(k), r = rec(k), isToday = k === todayKey();
   const status = r
-    ? `<p class="status ok">已確認（${new Date(r.confirmedAt).toLocaleString("zh-TW", {timeZone: TZ, month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit"})}）${d.dirty ? "・有未儲存的修改" : ""}</p>`
-    : (k <= todayKey() && d.entries.length ? `<p class="status todo">還沒確認</p>` : "");
+    ? `<p class="status ok">✅ 已確認（${new Date(r.confirmedAt).toLocaleString("zh-TW", {timeZone: TZ, month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit"})}）${d.dirty ? "・有未儲存的修改" : ""}</p>`
+    : (k <= todayKey() && d.entries.length ? `<p class="status todo">⏰ 還沒確認</p>` : "");
 
   const cards = d.entries.map((e, i) => {
     const s = e.sid ? sById(e.sid) : null;
@@ -594,10 +596,10 @@ function viewToday(){
   </div>
   ${status}
   ${cards || (sched().length
-    ? `<div class="empty-state">今天課表上沒有課。<br>有加課或其他收入，可以從下面新增。</div>`
-    : `<div class="empty-state">還沒有設定課表。<br><a href="#schedule">先到「課表設定」新增學生</a>，之後每天就會自動列出要上的課。</div>`)}
+    ? `<div class="empty-state">🎉 今天課表上沒有課。<br>有加課或其他收入，可以從下面新增。</div>`
+    : `<div class="empty-state">👋 還沒有設定課表。<br><a href="#schedule">先到「課表設定」新增學生</a>，之後每天就會自動列出要上的課。</div>`)}
   <div class="addbox">
-    <h3>新增加課或其他收入</h3>
+    <h3>➕ 新增加課或其他收入</h3>
     <div class="grid2">
       <label class="f">學生／項目<select id="addWho">${opts}<option value="__other">其他（直接填金額）</option></select></label>
       <label class="f" id="addValL">時數<input id="addVal" class="num" inputmode="decimal" placeholder="例如 1.5"></label>
@@ -681,14 +683,14 @@ function viewOverview(){
   const [y, m] = ym.split("-");
   return `
   <div class="daynav"><button data-a="pm" aria-label="上個月">‹</button>
-    <div class="t"><b class="num">${y}/${+m}</b><span>月總覽</span></div>
+    <div class="t"><b class="num">${y}/${+m}</b><span>💰 月總覽</span></div>
     <button data-a="nm" aria-label="下個月">›</button></div>
   <div class="hero"><div class="big num">${money(st.total)}</div>
     <p>已確認 ${st.n} 堂、${fmtH(st.hours)} 小時・照課表全月約 ${money(st.expected)}${missing ? `・<span class="danger">${missing} 天未確認</span>` : ""}</p></div>
   <div class="cal">${cells}</div>
   <div class="legend"><span><i style="background:var(--blueSoft)"></i>已確認</span><span><i style="background:var(--redSoft);border:1px solid var(--red)"></i>未確認</span><span><i style="border:1px solid var(--line)"></i>課表預估</span></div>
-  <div class="sec"><h3>各學生小計</h3>${rows || `<p class="note">這個月還沒有確認過的課。</p>`}</div>
-  <div class="sec"><h3>每日明細</h3><ul class="days">${list || `<li class="note">尚無紀錄</li>`}</ul></div>
+  <div class="sec"><h3>🧑‍🎓 各學生小計</h3>${rows || `<p class="note">這個月還沒有確認過的課。</p>`}</div>
+  <div class="sec"><h3>🧾 每日明細</h3><ul class="days">${list || `<li class="note">尚無紀錄</li>`}</ul></div>
   <div class="sec"><button data-a="csv" style="width:100%">匯出這個月（CSV，可用 Excel 開）</button></div>`;
 }
 
@@ -757,7 +759,7 @@ function viewSchedule(){
     <button data-a="sadd" style="width:100%">＋ 新增學生</button>
 
     <div class="sec">
-      <h3>跨裝置同步</h3>
+      <h3>🔄 跨裝置同步</h3>
       <div class="card" style="margin-bottom:0">
         ${S.sync.cfg ? `
         <p class="status ok" id="syncDetail" style="margin-bottom:10px"></p>
@@ -788,7 +790,7 @@ function viewSchedule(){
     </div>
 
     <div class="sec">
-      <h3>本機檔案備份與還原</h3>
+      <h3>💾 本機檔案備份與還原</h3>
       <p class="note" style="margin:0 0 10px">離線也能正常使用。匯入時，備份裡有的日子和學生以備份為準，其餘保留。</p>
       <div class="grid2">
         <button data-a="exportJson">匯出 JSON 備份</button>
